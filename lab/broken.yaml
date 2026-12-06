@@ -1,0 +1,58 @@
+# Three things users hit, in one Project: an image that does not exist, a git repo that does not exist,
+# and a Stage that updates an Argo CD Application without the kargo.akuity.io/authorized-stage annotation.
+# Needs Kargo and Argo CD in a test cluster. Remove with: kubectl delete -f lab/broken.yaml
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Project
+metadata: {name: kd-broken}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata: {name: wh-bad-image, namespace: kd-broken}
+spec:
+  subscriptions:
+  - image: {repoURL: ghcr.io/akuity/does-not-exist-kd, constraint: ^1.0.0}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata: {name: wh-bad-git, namespace: kd-broken}
+spec:
+  subscriptions:
+  - git: {repoURL: https://github.com/shanurwan/no-such-repo-kd.git, branch: main}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Warehouse
+metadata: {name: wh-ok, namespace: kd-broken}
+spec:
+  subscriptions:
+  - image: {repoURL: ghcr.io/akuity/guestbook, constraint: ^0.0.1, discoveryLimit: 1}
+---
+# No kargo.akuity.io/authorized-stage annotation on purpose.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: kd-unauthorized, namespace: argocd}
+spec:
+  project: default
+  source: {repoURL: https://stefanprodan.github.io/podinfo, chart: podinfo, targetRevision: 6.9.2}
+  destination: {server: https://kubernetes.default.svc, namespace: kd-unauthorized}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: ProjectConfig
+metadata: {name: kd-broken, namespace: kd-broken}
+spec:
+  promotionPolicies:
+  - {stage: unauthorized-app, autoPromotionEnabled: true}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata: {name: unauthorized-app, namespace: kd-broken}
+spec:
+  requestedFreight:
+  - origin: {kind: Warehouse, name: wh-ok}
+    sources: {direct: true}
+  promotionTemplate:
+    spec:
+      steps:
+      - uses: argocd-update
+        config:
+          apps:
+          - name: kd-unauthorized

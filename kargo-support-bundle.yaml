@@ -1,0 +1,147 @@
+# Support bundle for a Kargo installation (troubleshoot.sh), in the same format as Akuity's Argo CD agent
+# spec. Collects the Kargo control plane, its logs, and Kargo's custom resources; the analyzers turn the
+# common failure modes into pass / warn / fail lines.
+#
+#   kubectl krew install support-bundle
+#   kubectl support-bundle ./kargo-support-bundle.yaml
+#
+# Add your Project namespaces under clusterResources.namespaces, so their Warehouses, Stages, Freight and
+# Promotions are included. Secrets are not collected; troubleshoot.sh redacts tokens and passwords in
+# what it does collect.
+apiVersion: troubleshoot.sh/v1beta2
+kind: SupportBundle
+metadata:
+  name: kargo
+spec:
+  collectors:
+    - clusterInfo: {}
+    - clusterResources:
+        namespaces:
+          - kargo
+          # - my-project
+    - logs:
+        name: logs/kargo
+        namespace: kargo
+        selector:
+          - app.kubernetes.io/instance=kargo
+        limits:
+          maxLines: 10000
+          maxBytes: 5000000
+  analyzers:
+    - clusterVersion:
+        outcomes:
+          - fail:
+              when: "< 1.29.0"
+              message: Kubernetes older than 1.29; check Kargo's supported versions before upgrading Kargo.
+          - pass:
+              message: Kubernetes version is in range.
+    - customResourceDefinition:
+        checkName: Kargo CRDs installed
+        customResourceDefinitionName: stages.kargo.akuity.io
+        outcomes:
+          - fail:
+              message: Kargo CRDs are missing. Helm does not upgrade CRDs; re-apply the chart's CRDs.
+          - pass:
+              message: Kargo CRDs are present.
+    - deploymentStatus:
+        name: kargo-api
+        namespace: kargo
+        outcomes:
+          - fail:
+              when: "< 1"
+              message: The Kargo API (UI and CLI backend) has no ready replicas.
+          - pass:
+              message: kargo-api is ready.
+    - deploymentStatus:
+        name: kargo-controller
+        namespace: kargo
+        outcomes:
+          - fail:
+              when: "< 1"
+              message: The Kargo controller has no ready replicas; nothing will be discovered or promoted.
+          - pass:
+              message: kargo-controller is ready.
+    - deploymentStatus:
+        name: kargo-management-controller
+        namespace: kargo
+        outcomes:
+          - fail:
+              when: "< 1"
+              message: The management controller has no ready replicas; new Projects will not get their namespaces and RBAC.
+          - pass:
+              message: kargo-management-controller is ready.
+    - deploymentStatus:
+        name: kargo-webhooks-server
+        namespace: kargo
+        outcomes:
+          - fail:
+              when: "< 1"
+              message: The webhooks server has no ready replicas; creating or changing Kargo resources will be rejected.
+          - pass:
+              message: kargo-webhooks-server is ready.
+    - textAnalyze:
+        checkName: Argo CD Applications not authorized for a Stage
+        fileName: cluster-resources/custom-resources/promotions.kargo.akuity.io/*.json
+        regex: 'Argo CD Application .* is not authorized'
+        outcomes:
+          - fail:
+              when: "true"
+              message: A promotion tried to update an Argo CD Application that does not carry the annotation kargo.akuity.io/authorized-stage "<project>:<stage>".
+          - pass:
+              when: "false"
+              message: No unauthorized Argo CD Application updates.
+    - textAnalyze:
+        checkName: Git credentials or repo URL
+        fileName: logs/kargo/kargo-controller-*/controller.log
+        regex: 'could not read Username|Authentication failed|authentication required'
+        outcomes:
+          - warn:
+              when: "true"
+              message: Git asked for credentials. Either the repo URL is wrong (GitHub answers 401 for repos that do not exist), or it is private and the Project has no git credential Secret.
+          - pass:
+              when: "false"
+              message: No git authentication errors.
+    - textAnalyze:
+        checkName: Image registry access
+        fileName: logs/kargo/kargo-controller-*/controller.log
+        regex: 'error listing tags'
+        outcomes:
+          - warn:
+              when: "true"
+              message: A Warehouse cannot list image tags. Check the repoURL, or add an image credential Secret for private registries.
+          - pass:
+              when: "false"
+              message: No registry tag-listing errors.
+    - textAnalyze:
+        checkName: TLS trust
+        fileName: logs/kargo/*/*.log
+        regex: 'x509: |certificate signed by unknown authority'
+        outcomes:
+          - fail:
+              when: "true"
+              message: A Kargo component does not trust a certificate (git host, registry, Argo CD or OIDC provider). Mount the CA into the Kargo pods or fix the endpoint certificate.
+          - pass:
+              when: "false"
+              message: No TLS trust errors.
+    - textAnalyze:
+        checkName: Warehouses failing discovery
+        fileName: cluster-resources/custom-resources/warehouses.kargo.akuity.io/*.json
+        regex: '"reason": "DiscoveryFailure"'
+        outcomes:
+          - fail:
+              when: "true"
+              message: At least one Warehouse is failing artifact discovery; its Ready condition holds the error.
+          - pass:
+              when: "false"
+              message: No Warehouse is failing discovery (in the collected namespaces).
+    - textAnalyze:
+        checkName: Promotions errored
+        fileName: cluster-resources/custom-resources/promotions.kargo.akuity.io/*.json
+        regex: '"phase": "Errored"'
+        outcomes:
+          - warn:
+              when: "true"
+              message: At least one Promotion errored; see its status.message.
+          - pass:
+              when: "false"
+              message: No errored Promotions (in the collected namespaces).
