@@ -5,23 +5,51 @@
 # Kargo itself reports, and the next step.
 #
 #   kargo-doctor [--project NAME] [--since 30m] [--kargo-namespace kargo] [--argocd-namespace argocd]
+#   kargo-doctor --api [--kargo-namespace akuity] ...   # Kargo on the Akuity Platform (or any Kargo API)
 #
-# Needs kubectl (with read access to the Kargo and Argo CD namespaces and the Kargo CRDs) and jq.
-# It never changes anything in the cluster.
+# Needs jq. Default mode reads Kargo's resources with kubectl (read access to the Kargo and Argo CD
+# namespaces and the Kargo CRDs). With --api it reads them through the logged-in kargo CLI instead, for
+# Kargo whose control plane is hosted (Akuity Platform); kubectl is then only used for the agent namespace,
+# and Argo CD apps are read with the argocd CLI if ARGOCD_SERVER and ARGOCD_AUTH_TOKEN are set.
+# It never changes anything.
 set -uo pipefail
 
-KNS=kargo; ANS=argocd; SINCE=30m; ONLY_PROJECT=""
+KNS=kargo; ANS=argocd; SINCE=30m; ONLY_PROJECT=""; API=0; KNS_SET=0
 while [ $# -gt 0 ]; do
   case $1 in
     --project) ONLY_PROJECT=$2; shift 2;;
     --since) SINCE=$2; shift 2;;
-    --kargo-namespace) KNS=$2; shift 2;;
+    --kargo-namespace) KNS=$2; KNS_SET=1; shift 2;;
     --argocd-namespace) ANS=$2; shift 2;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --api) API=1; shift;;
+    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
 done
 command -v jq >/dev/null || { echo "kargo-doctor needs jq" >&2; exit 2; }
+[ $API = 1 ] && [ $KNS_SET = 0 ] && KNS=akuity   # the Akuity Platform installs its Kargo agent here
+
+klist() { jq -c 'if .kind == "List" or has("items") then .items //= [] elif .kind then {items: [.]} else {items: []} end'; }
+# kj KIND PROJECT: a Kargo List (or, for projectconfig, the object) as JSON, from the cluster or the Kargo API.
+kj() {
+  if [ $API = 1 ]; then
+    # The kargo CLI prints a bare object when there is exactly one, and items: null when there are none.
+    if [ "$1" = projectconfig ]; then kargo get projectconfig --project "$2" -o json 2>/dev/null || echo '{}'
+    else (kargo get "$1" --project "$2" -o json 2>/dev/null || echo '{}') | klist; fi
+  elif [ "$1" = projectconfig ]; then
+    kubectl -n "$2" get projectconfigs.kargo.akuity.io "$2" -o json 2>/dev/null || echo '{}'
+  else
+    kubectl -n "$2" get "$1.kargo.akuity.io" -o json 2>/dev/null || echo '{"items":[]}'
+  fi
+}
+# Argo CD Application as JSON, or nothing.
+argo_app() { # name namespace
+  if [ $API = 1 ]; then
+    [ -n "${ARGOCD_SERVER:-}" ] && argocd app get "$1" --app-namespace "$2" --grpc-web -o json 2>/dev/null
+  else
+    kubectl -n "$2" get applications.argoproj.io "$1" -o json 2>/dev/null
+  fi
+}
 
 CRIT=0; WARN=0
 finding() { # level title evidence next-step
@@ -64,19 +92,32 @@ cond() { jq -r --arg t "$2" '(.status.conditions // [])[] | select(.type==$t) | 
 
 echo "# kargo-doctor report"
 echo
-echo "Context: \`$(kubectl config current-context 2>/dev/null)\` · generated $(date -u +%Y-%m-%dT%H:%MZ) · log window $SINCE"
+if [ $API = 1 ]; then
+  echo "Kargo API: \`$(sed -n 's/^apiAddress: *//p' "${XDG_CONFIG_HOME:-$HOME/.config}/kargo/config" 2>/dev/null)\` · agent context: \`$(kubectl config current-context 2>/dev/null)\` · generated $(date -u +%Y-%m-%dT%H:%MZ) · log window $SINCE"
+else
+  echo "Context: \`$(kubectl config current-context 2>/dev/null)\` · generated $(date -u +%Y-%m-%dT%H:%MZ) · log window $SINCE"
+fi
 echo
 
 # ---------------------------------------------------------------- versions
 echo "## Versions"
-SERVER_IMG=$(kubectl -n "$KNS" get deploy -l app.kubernetes.io/component=api -o jsonpath='{.items[0].spec.template.spec.containers[0].image}' 2>/dev/null)
-[ -z "$SERVER_IMG" ] && SERVER_IMG=$(kubectl -n "$KNS" get deploy kargo-api -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
-SERVER_V=${SERVER_IMG##*:}
-CLI_V=$(kargo version --client 2>/dev/null | sed -n 's/.*Client Version: *//p' | head -1)
-ARGO_IMG=$(kubectl -n "$ANS" get deploy argocd-server -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+if [ $API = 1 ]; then
+  VJ=$(kargo version -o json 2>/dev/null)
+  SERVER_V=$(jq -r '.server.version // empty' <<<"${VJ:-{\}}")
+  CLI_V=$(jq -r '.client.version // empty' <<<"${VJ:-{\}}")
+  ARGO_IMG=$(kubectl -n "$KNS" get deploy argocd-application-controller -o jsonpath='{.spec.template.spec.containers[-1].image}' 2>/dev/null)
+else
+  SERVER_IMG=$(kubectl -n "$KNS" get deploy -l app.kubernetes.io/component=api -o jsonpath='{.items[0].spec.template.spec.containers[0].image}' 2>/dev/null)
+  [ -z "$SERVER_IMG" ] && SERVER_IMG=$(kubectl -n "$KNS" get deploy kargo-api -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+  SERVER_V=${SERVER_IMG##*:}
+  CLI_V=$(kargo version --client 2>/dev/null | sed -n 's/.*Client Version: *//p' | head -1)
+  ARGO_IMG=$(kubectl -n "$ANS" get deploy argocd-server -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+fi
 echo "- Kargo server: \`${SERVER_V:-not found}\` · local kargo CLI: \`${CLI_V:-not installed}\` · Argo CD: \`${ARGO_IMG##*:}\`"
-if [ -z "$SERVER_V" ]; then
-  finding CRIT "No Kargo API Deployment found in namespace $KNS" "" "Pass --kargo-namespace if Kargo is installed elsewhere."
+if [ -z "$SERVER_V" ] && [ $API = 1 ]; then
+  finding CRIT "The Kargo API did not answer" "" "kargo login <instance URL> (for the Akuity Platform: the Kargo instance URL from the Akuity UI), then rerun."
+elif [ -z "$SERVER_V" ]; then
+  finding CRIT "No Kargo API Deployment found in namespace $KNS" "" "Pass --kargo-namespace if Kargo is installed elsewhere, or use --api for Kargo on the Akuity Platform."
 elif [ -n "$CLI_V" ]; then
   s_minor=$(echo "$SERVER_V" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/'); c_minor=$(echo "$CLI_V" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/')
   [ "$s_minor" != "$c_minor" ] && finding WARN "CLI and server minor versions differ ($CLI_V vs $SERVER_V)" \
@@ -111,8 +152,17 @@ echo
 # ---------------------------------------------------------------- controller logs
 echo "## Controller errors in the last $SINCE"
 # Some errors (git output) span several physical lines: join lines without a leading timestamp back on.
-LOGS=$(kubectl -n "$KNS" logs deploy/kargo-controller --since="$SINCE" 2>/dev/null \
-  | awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2}T/ { if (rec != "") print rec; rec = $0; next } { rec = rec " " $0 } END { if (rec != "") print rec }' \
+# Helm installs log in console format (time TAB level TAB caller TAB msg TAB json); the Akuity agent logs
+# JSON lines. JSON ERROR records are rewritten into the console layout so both group the same way.
+CTRLS=$(kubectl -n "$KNS" get deploy -l app.kubernetes.io/name=kargo,app.kubernetes.io/component=controller -o name 2>/dev/null)
+[ -z "$CTRLS" ] && finding WARN "No Kargo controller Deployment found in namespace $KNS" "" "Pass --kargo-namespace (the Akuity Platform agent runs in akuity)."
+LOGS=$(for d in $CTRLS; do kubectl -n "$KNS" logs "$d" -c controller --since="$SINCE" 2>/dev/null; done \
+  | awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2}T|^[{]/ { if (rec != "") print rec; rec = $0; next } { rec = rec " " $0 } END { if (rec != "") print rec }' \
+  | while IFS= read -r line; do
+      if [[ $line == "{"* ]]; then
+        jq -r 'select(.level=="ERROR") | "\(.ts)\tERROR\t\(.caller // "")\t\(.msg)\t\({error: (.error // "")} | tojson)"' <<<"$line" 2>/dev/null
+      else printf '%s\n' "$line"; fi
+    done \
   | grep -P '\tERROR\t')
 if [ -z "$LOGS" ]; then echo "- No ERROR lines."
 else
@@ -124,7 +174,7 @@ else
         err=$(jq -r '.error // empty | gsub("[\n\t]+"; " ")' <<<"$js" 2>/dev/null)
         echo "$msg${err:+: $err}"
       done \
-    | sed -E 's/[0-9a-f]{40}/<sha>/g; s/"[^"]{25,}"/"…"/g; s/namespace "[^"]+"/namespace "…"/g; s/repo-[0-9]+/repo-N/g' \
+    | sed -E 's/[0-9a-f]{40}/<sha>/g; s/repo-[0-9]+/repo-N/g; s/"[^"]{25,}"/"…"/g; s/namespace "[^"]+"/namespace "…"/g' \
     | cut -c1-600 | sort | uniq -c | sort -rn | head -5 \
     | while read -r count msg; do
         finding INFO "$count× $(echo "$msg" | cut -c1-150)…" "$msg" "$(hint_for "$msg")"
@@ -133,21 +183,50 @@ fi
 echo
 
 # ---------------------------------------------------------------- projects
-PROJECTS=$(kubectl get projects.kargo.akuity.io -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
+if [ $API = 1 ]; then
+  PROJECTS=$( (kargo get projects -o json 2>/dev/null || echo '{}') | klist | jq -r '[.items[].metadata.name] | join(" ")')
+else
+  PROJECTS=$(kubectl get projects.kargo.akuity.io -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
+fi
 [ -n "$ONLY_PROJECT" ] && PROJECTS=$ONLY_PROJECT
+NOW=$(date -u +%s)
+# A Warehouse or Stage that no controller has ever touched has an empty status. With sharded controllers
+# (every Akuity Platform agent is a shard) that happens when nothing is the default shard, or the object
+# names a shard no agent serves; the Project itself still reports Ready.
+never_reconciled() { # json kind name: records it in UNREC (grouped by shard) and returns 0 if never reconciled
+  local age shard
+  [ "$(jq -r '(.status // {}) | (.observedGeneration // .conditions // empty) | tostring' <<<"$1")" != "" ] && return 1
+  age=$(( NOW - $(date -u -d "$(jq -r '.metadata.creationTimestamp' <<<"$1")" +%s) ))
+  [ $age -lt 120 ] && return 1
+  shard=$(jq -r '.spec.shard // .metadata.labels["kargo.akuity.io/shard"] // ""' <<<"$1")
+  UNREC+="${shard:-<none>}"$'\t'"$2 $3 ($((age/60)) min old)"$'\n'
+  return 0
+}
+report_unreconciled() {
+  local shard list
+  for shard in $(printf '%s' "$UNREC" | cut -f1 | sort -u); do
+    list=$(printf '%s' "$UNREC" | awk -F'\t' -v s="$shard" '$1==s {print $2}' | paste -sd, - | sed 's/,/, /g')
+    finding CRIT "$(printf '%s' "$UNREC" | awk -F'\t' -v s="$shard" '$1==s' | wc -l) object(s) never reconciled by any Kargo controller (shard: $shard)" \
+      "$list: empty status; the Project still reports Ready." \
+      "$( [ "$shard" != "<none>" ] && echo "Check that a controller / Akuity agent named $shard exists and is healthy." \
+        || echo "Objects without a shard are handled only by the default controller. On the Akuity Platform make one agent the default shard (akuity kargo agent update --default-shard), or set spec.shard to an agent's name.")"
+  done
+}
 for P in $PROJECTS; do
+  UNREC=""
   echo "## Project \`$P\`"
-  PC=$(kubectl -n "$P" get projectconfigs.kargo.akuity.io "$P" -o json 2>/dev/null || echo '{}')
+  PC=$(kj projectconfig "$P")
   AUTO=$(jq -r '[(.spec.promotionPolicies // [])[] | select(.autoPromotionEnabled==true) | (.stage // .stageSelector.name // empty)] | join(" ")' <<<"$PC")
-  WHS=$(kubectl -n "$P" get warehouses.kargo.akuity.io -o json)
-  STAGES=$(kubectl -n "$P" get stages.kargo.akuity.io -o json)
-  FREIGHT=$(kubectl -n "$P" get freight.kargo.akuity.io -o json)
-  PROMOS=$(kubectl -n "$P" get promotions.kargo.akuity.io -o json)
+  WHS=$(kj warehouses "$P")
+  STAGES=$(kj stages "$P")
+  FREIGHT=$(kj freight "$P")
+  PROMOS=$(kj promotions "$P")
   echo "- $(jq '.items|length' <<<"$WHS") Warehouse(s), $(jq '.items|length' <<<"$STAGES") Stage(s), $(jq '.items|length' <<<"$FREIGHT") Freight, auto-promotion on: ${AUTO:-none}"
 
   # Warehouses
   for W in $(jq -r '.items[].metadata.name' <<<"$WHS"); do
     w=$(jq --arg n "$W" '.items[] | select(.metadata.name==$n)' <<<"$WHS")
+    never_reconciled "$w" Warehouse "$W" && continue
     IFS=$'\t' read -r st reason msg < <(cond "$w" Ready)
     nf=$(jq --arg n "$W" '[.items[] | select(.origin.name==$n)] | length' <<<"$FREIGHT")
     if [ "$st" = False ]; then
@@ -160,6 +239,7 @@ for P in $PROJECTS; do
   # Stages
   for S in $(jq -r '.items[].metadata.name' <<<"$STAGES"); do
     s=$(jq --arg n "$S" '.items[] | select(.metadata.name==$n)' <<<"$STAGES")
+    never_reconciled "$s" Stage "$S" && continue
     cur=$(jq -r '.status.freightHistory[0].items // {} | [.[].name] | first // ""' <<<"$s")
     last=$(jq -c --arg n "$S" '[.items[] | select(.spec.stage==$n)] | sort_by(.metadata.creationTimestamp) | last // empty' <<<"$PROMOS")
     [ -z "$last" ] && lastj='{}' || lastj=$last
@@ -173,7 +253,7 @@ for P in $PROJECTS; do
     elif [ "$rst" = False ] && [ -n "$cur" ]; then
       finding WARN "Stage $S is not Ready ($rreason)" "$rmsg" "$(hint_for "$rmsg")"
     fi
-    [ "$health" = Unhealthy ] && finding WARN "Stage $S is Unhealthy" "$(jq -r '.status.health.issues // [] | join("; ")' <<<"$s")" "Open the Stage in the UI or: kubectl -n $P get stage $S -o yaml"
+    [ "$health" = Unhealthy ] && finding WARN "Stage $S is Unhealthy" "$(jq -r '.status.health.issues // [] | join("; ")' <<<"$s")" "Open the Stage in the UI or: kargo get stage --project=$P $S -o yaml"
 
     # Auto-promotion enabled, Freight available, nothing promoted yet (Kargo picks up a ProjectConfig change
     # only on the Stage's next reconcile, up to 5 minutes later).
@@ -192,12 +272,16 @@ for P in $PROJECTS; do
     # Argo CD Applications updated by this Stage (inline steps only; PromotionTasks are not expanded).
     for A in $(jq -r '.spec.promotionTemplate.spec.steps[]? | select(.uses=="argocd-update") | .config.apps[]?.name // empty' <<<"$s"); do
       app_ns=$(jq -r --arg a "$A" '.spec.promotionTemplate.spec.steps[]? | select(.uses=="argocd-update") | .config.apps[]? | select(.name==$a) | .namespace // empty' <<<"$s"); app_ns=${app_ns:-$ANS}
-      app=$(kubectl -n "$app_ns" get applications.argoproj.io "$A" -o json 2>/dev/null)
+      if [ $API = 1 ] && [ -z "${ARGOCD_SERVER:-}" ]; then
+        finding INFO "Argo CD app $A not checked" "" "Set ARGOCD_SERVER and ARGOCD_AUTH_TOKEN (a read-only account token) to include Argo CD apps."; continue
+      fi
+      app=$(argo_app "$A" "$app_ns")
       if [ -z "$app" ]; then finding CRIT "Stage $S updates Argo CD app $app_ns/$A, which does not exist" "" "Check the app name/namespace in the argocd-update step."; continue; fi
       auth=$(jq -r '.metadata.annotations["kargo.akuity.io/authorized-stage"] // ""' <<<"$app")
       if [ "$auth" != "$P:$S" ] && [[ "$auth" != *"*"* ]]; then
         finding CRIT "Argo CD app $A is not authorized for Stage $S" "annotation kargo.akuity.io/authorized-stage=\"${auth:-<missing>}\"" \
-          "kubectl -n $app_ns annotate application $A kargo.akuity.io/authorized-stage=$P:$S --overwrite"
+          "$( [ $API = 1 ] && echo "Add the annotation kargo.akuity.io/authorized-stage: \"$P:$S\" to the Application in Git or in its Akuity manifest (akuity argocd apply)." \
+            || echo "kubectl -n $app_ns annotate application $A kargo.akuity.io/authorized-stage=$P:$S --overwrite")"
       fi
       prune=$(jq -r '[.status.resources[]? | select(.requiresPruning==true) | "\(.kind)/\(.name)"] | join(", ")' <<<"$app")
       autosync=$(jq -r '.spec.syncPolicy.automated // empty' <<<"$app")
@@ -208,6 +292,7 @@ for P in $PROJECTS; do
       fi
     done
   done
+  report_unreconciled
   echo
 done
 
