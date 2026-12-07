@@ -163,7 +163,7 @@ LOGS=$(for d in $CTRLS; do kubectl -n "$KNS" logs "$d" -c controller --since="$S
         jq -r 'select(.level=="ERROR") | "\(.ts)\tERROR\t\(.caller // "")\t\(.msg)\t\({error: (.error // "")} | tojson)"' <<<"$line" 2>/dev/null
       else printf '%s\n' "$line"; fi
     done \
-  | grep -P '\tERROR\t')
+  | awk -F'\t' '$2 == "ERROR"')
 if [ -z "$LOGS" ]; then echo "- No ERROR lines."
 else
   # Each line: time, level, caller, message, JSON fields. Group by message + the "error" field, with long
@@ -196,7 +196,7 @@ NOW=$(date -u +%s)
 never_reconciled() { # json kind name: records it in UNREC (grouped by shard) and returns 0 if never reconciled
   local age shard
   [ "$(jq -r '(.status // {}) | (.observedGeneration // .conditions // empty) | tostring' <<<"$1")" != "" ] && return 1
-  age=$(( NOW - $(date -u -d "$(jq -r '.metadata.creationTimestamp' <<<"$1")" +%s) ))
+  age=$(( NOW - $(jq -r '.metadata.creationTimestamp | fromdateiso8601' <<<"$1") ))
   [ $age -lt 120 ] && return 1
   shard=$(jq -r '.spec.shard // .metadata.labels["kargo.akuity.io/shard"] // ""' <<<"$1")
   UNREC+="${shard:-<none>}"$'\t'"$2 $3 ($((age/60)) min old)"$'\n'
@@ -278,7 +278,13 @@ for P in $PROJECTS; do
       app=$(argo_app "$A" "$app_ns")
       if [ -z "$app" ]; then finding CRIT "Stage $S updates Argo CD app $app_ns/$A, which does not exist" "" "Check the app name/namespace in the argocd-update step."; continue; fi
       auth=$(jq -r '.metadata.annotations["kargo.akuity.io/authorized-stage"] // ""' <<<"$app")
-      if [ "$auth" != "$P:$S" ] && [[ "$auth" != *"*"* ]]; then
+      # Kargo v1.12 accepts a comma-separated list of <project>:<stage> and rejects "*" globs outright.
+      authorized=$(jq -rn --arg v "$auth" --arg want "$P:$S" \
+        '[$v | split(",")[] | gsub("[ \t]"; "") | select(length > 0)] | if any(contains("*")) then "glob" elif index($want) then "yes" else "no" end')
+      if [ "$authorized" = glob ]; then
+        finding CRIT "Argo CD app $A uses a glob in kargo.akuity.io/authorized-stage" "annotation=\"$auth\"" \
+          "Glob expressions are no longer accepted (the promotion errors). List each Stage instead: \"$P:$S\" or \"$P:$S,other-project:other-stage\"."
+      elif [ "$authorized" = no ]; then
         finding CRIT "Argo CD app $A is not authorized for Stage $S" "annotation kargo.akuity.io/authorized-stage=\"${auth:-<missing>}\"" \
           "$( [ $API = 1 ] && echo "Add the annotation kargo.akuity.io/authorized-stage: \"$P:$S\" to the Application in Git or in its Akuity manifest (akuity argocd apply)." \
             || echo "kubectl -n $app_ns annotate application $A kargo.akuity.io/authorized-stage=$P:$S --overwrite")"
