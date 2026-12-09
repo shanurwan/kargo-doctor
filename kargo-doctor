@@ -1,33 +1,44 @@
 #!/usr/bin/env bash
 # kargo-doctor: read-only health check for a Kargo installation.
 # Looks at the control plane, controller logs, and every Project's Warehouses, Stages, Promotions and
-# the Argo CD Applications they update. Prints a Markdown report: each finding has a level, the evidence
-# Kargo itself reports, and the next step.
+# the Argo CD Applications they update. Prints a Markdown report: each finding has a level, a stable code
+# (KD-001...), the evidence Kargo itself reports, and the next step.
 #
 #   kargo-doctor [--project NAME] [--since 30m] [--kargo-namespace kargo] [--argocd-namespace argocd]
+#   kargo-doctor why PROJECT/STAGE      # why is this Stage not getting new Freight or not promoting?
 #   kargo-doctor --api [--kargo-namespace akuity] ...   # Kargo on the Akuity Platform (or any Kargo API)
+#   add --ticket for a short block to paste into a support ticket (secrets redacted; --redact-names
+#   also replaces project, stage, warehouse and app names with short hashes)
 #
 # Needs jq. Default mode reads Kargo's resources with kubectl (read access to the Kargo and Argo CD
 # namespaces and the Kargo CRDs). With --api it reads them through the logged-in kargo CLI instead, for
 # Kargo whose control plane is hosted (Akuity Platform); kubectl is then only used for the agent namespace,
 # and Argo CD apps are read with the argocd CLI if ARGOCD_SERVER and ARGOCD_AUTH_TOKEN are set.
-# It never changes anything.
+# It never changes anything. Exit code 1 means a critical finding (or, for why, a blocking gate).
 set -uo pipefail
 
-KNS=kargo; ANS=argocd; SINCE=30m; ONLY_PROJECT=""; API=0; KNS_SET=0
+KNS=kargo; ANS=argocd; SINCE=30m; ONLY_PROJECT=""; API=0; KNS_SET=0; WHY=""; TICKET=0; REDACT_NAMES=0
 while [ $# -gt 0 ]; do
   case $1 in
+    why) WHY=${2:-}; case $WHY in ?*/?*) ;; *) echo "usage: kargo-doctor why PROJECT/STAGE" >&2; exit 2;; esac; shift 2;;
     --project) ONLY_PROJECT=$2; shift 2;;
     --since) SINCE=$2; shift 2;;
     --kargo-namespace) KNS=$2; KNS_SET=1; shift 2;;
     --argocd-namespace) ANS=$2; shift 2;;
     --api) API=1; shift;;
-    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --ticket) TICKET=1; shift;;
+    --redact-names) REDACT_NAMES=1; shift;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
 done
 command -v jq >/dev/null || { echo "kargo-doctor needs jq" >&2; exit 2; }
 [ $API = 1 ] && [ $KNS_SET = 0 ] && KNS=akuity   # the Akuity Platform installs its Kargo agent here
+DOC=https://github.com/shanurwan/kargo-doctor
+KCFG="${XDG_CONFIG_HOME:-$HOME/.config}/kargo/config"
+# With --ticket the full report is discarded and only the ticket block is printed (on fd 3).
+exec 3>&1
+[ $TICKET = 1 ] && exec 1>/dev/null
 
 klist() { jq -c 'if .kind == "List" or has("items") then .items //= [] elif .kind then {items: [.]} else {items: []} end'; }
 # kj KIND PROJECT: a Kargo List (or, for projectconfig, the object) as JSON, from the cluster or the Kargo API.
@@ -51,17 +62,22 @@ argo_app() { # name namespace
   fi
 }
 
-CRIT=0; WARN=0
-finding() { # level title evidence next-step
-  local icon
-  case $1 in CRIT) icon="❌"; CRIT=$((CRIT+1));; WARN) icon="⚠️"; WARN=$((WARN+1));; *) icon="ℹ️";; esac
-  printf -- '- %s **%s**\n' "$icon" "$2"
-  if [ -n "${3:-}" ]; then
-    local e; e=$(printf '%s' "$3" | tr '\n\t' '  ' | sed 's/  */ /g')
+oneline() { printf '%s' "$1" | tr '\n\t' '  ' | sed 's/  */ /g'; }
+NAMES=""   # kind TAB name, for --redact-names
+seen() { [ -n "$2" ] && NAMES+="$1"$'\t'"$2"$'\n'; }
+
+CRIT=0; WARN=0; FINDINGS=""; CUR_P=""   # CUR_P: the Project a finding belongs to, for the ticket
+finding() { # code level title evidence next-step
+  local icon e
+  case $2 in CRIT) icon="❌"; CRIT=$((CRIT+1));; WARN) icon="⚠️"; WARN=$((WARN+1));; *) icon="ℹ️";; esac
+  printf -- '- %s **%s** · [%s](%s#%s)\n' "$icon" "$3" "$1" "$DOC" "$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  e=$(oneline "${4:-}")
+  if [ -n "$e" ]; then
     [ ${#e} -gt 420 ] && e="${e:0:220} … ${e: -180}"
     printf '  - Evidence: %s\n' "$e"
   fi
-  [ -n "${4:-}" ] && printf '  - Next: %s\n' "$4"
+  [ -n "${5:-}" ] && printf '  - Next: %s\n' "$5"
+  FINDINGS+="$2"$'\t'"$1"$'\t'"${CUR_P:+$CUR_P: }$(oneline "$3")"$'\t'"$e"$'\t'"$(oneline "${5:-}")"$'\n'
 }
 
 # Turn a raw Kargo/Argo CD error into the likely cause. Order matters: first match wins.
@@ -90,61 +106,414 @@ hint_for() {
 
 cond() { jq -r --arg t "$2" '(.status.conditions // [])[] | select(.type==$t) | "\(.status)\t\(.reason // "")\t\((.message // "") | gsub("[\n\t]+"; " "))"' <<<"$1"; }
 
-echo "# kargo-doctor report"
-echo
-if [ $API = 1 ]; then
-  echo "Kargo API: \`$(sed -n 's/^apiAddress: *//p' "${XDG_CONFIG_HOME:-$HOME/.config}/kargo/config" 2>/dev/null)\` · agent context: \`$(kubectl config current-context 2>/dev/null)\` · generated $(date -u +%Y-%m-%dT%H:%MZ) · log window $SINCE"
-else
-  echo "Context: \`$(kubectl config current-context 2>/dev/null)\` · generated $(date -u +%Y-%m-%dT%H:%MZ) · log window $SINCE"
-fi
-echo
+# Kargo v1.12 accepts a comma-separated list of <project>:<stage> and rejects "*" globs outright.
+authz() { # annotation-value project:stage -> yes | no | glob
+  jq -rn --arg v "$1" --arg want "$2" \
+    '[$v | split(",")[] | gsub("[ \t]"; "") | select(length > 0)] | if any(contains("*")) then "glob" elif index($want) then "yes" else "no" end'
+}
+# The fix for an app that does not list the Stage: keep any Stages it already lists.
+authz_fix() { # app app-namespace annotation-value project stage
+  local v=$4:$5
+  [ -n "$3" ] && v="$3,$4:$5"
+  if [ $API = 1 ]; then echo "Add the annotation kargo.akuity.io/authorized-stage: \"$v\" to the Application in Git or in its Akuity manifest (akuity argocd apply)"
+  else echo "kubectl -n $2 annotate application $1 kargo.akuity.io/authorized-stage=$v --overwrite"; fi
+}
 
-# ---------------------------------------------------------------- versions
-echo "## Versions"
+# ---------------------------------------------------------------- environment
+# Controller Deployments and the shard each serves (SHARD_NAME / IS_DEFAULT_CONTROLLER from env or envFrom
+# ConfigMaps). A controller with no shard name is the default one; it handles objects without a shard.
+SHARDS=""; HAS_DEFAULT=0; SHARD_NAMES=" "
+CTRLS=$(kubectl -n "$KNS" get deploy -l app.kubernetes.io/name=kargo,app.kubernetes.io/component=controller -o name 2>/dev/null)
+for d in $CTRLS; do
+  dj=$(kubectl -n "$KNS" get "$d" -o json 2>/dev/null) || continue
+  envs=$(jq -c '[.spec.template.spec.containers[0].env[]? | select(.value != null) | {(.name): .value}] | add // {}' <<<"$dj")
+  for cm in $(jq -r '.spec.template.spec.containers[0].envFrom[]?.configMapRef.name // empty' <<<"$dj"); do
+    envs=$(jq -c --argjson e "$envs" '(.data // {}) + $e' < <(kubectl -n "$KNS" get configmap "$cm" -o json 2>/dev/null || echo '{}'))
+  done
+  sn=$(jq -r '.SHARD_NAME // ""' <<<"$envs"); def=$(jq -r '.IS_DEFAULT_CONTROLLER // "false"' <<<"$envs")
+  if [ -z "$sn" ] || [ "$def" = true ]; then HAS_DEFAULT=1; fi
+  [ -n "$sn" ] && SHARD_NAMES+="$sn "
+  SHARDS+="${SHARDS:+, }${d#*/} (shard ${sn:-none}$( { [ -z "$sn" ] || [ "$def" = true ]; } && echo ", default"))"
+done
+K8S_V=$(kubectl version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // empty')
 if [ $API = 1 ]; then
+  API_ADDR=$(sed -n 's/^apiAddress: *//p' "$KCFG" 2>/dev/null)
   VJ=$(kargo version -o json 2>/dev/null)
   SERVER_V=$(jq -r '.server.version // empty' <<<"${VJ:-{\}}")
   CLI_V=$(jq -r '.client.version // empty' <<<"${VJ:-{\}}")
   ARGO_IMG=$(kubectl -n "$KNS" get deploy argocd-application-controller -o jsonpath='{.spec.template.spec.containers[-1].image}' 2>/dev/null)
+  case $API_ADDR in *akuity.cloud*) MODE="API, Akuity Platform";; *) MODE="API";; esac
+  MODE="$MODE (kargo CLI at ${API_ADDR:-?}; agent namespace $KNS)"
+  seen host "${API_ADDR#*://}"
 else
   SERVER_IMG=$(kubectl -n "$KNS" get deploy -l app.kubernetes.io/component=api -o jsonpath='{.items[0].spec.template.spec.containers[0].image}' 2>/dev/null)
   [ -z "$SERVER_IMG" ] && SERVER_IMG=$(kubectl -n "$KNS" get deploy kargo-api -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
   SERVER_V=${SERVER_IMG##*:}
   CLI_V=$(kargo version --client 2>/dev/null | sed -n 's/.*Client Version: *//p' | head -1)
   ARGO_IMG=$(kubectl -n "$ANS" get deploy argocd-server -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
+  MODE="self-hosted (kubectl, Kargo namespace $KNS)"
 fi
-echo "- Kargo server: \`${SERVER_V:-not found}\` · local kargo CLI: \`${CLI_V:-not installed}\` · Argo CD: \`${ARGO_IMG##*:}\`"
+ARGO_V=${ARGO_IMG##*:}
+
+echo "# kargo-doctor report${WHY:+: why \`$WHY\`}"
+echo
+LW=""; [ -z "$WHY" ] && LW=" · log window $SINCE"
+if [ $API = 1 ]; then
+  echo "Kargo API: \`${API_ADDR:-}\` · agent context: \`$(kubectl config current-context 2>/dev/null)\` · generated $(date -u +%Y-%m-%dT%H:%MZ)$LW"
+else
+  echo "Context: \`$(kubectl config current-context 2>/dev/null)\` · generated $(date -u +%Y-%m-%dT%H:%MZ)$LW"
+fi
+echo
+
+# ---------------------------------------------------------------- versions
+echo "## Versions"
+echo "- Kargo server: \`${SERVER_V:-not found}\` · local kargo CLI: \`${CLI_V:-not installed}\` · Argo CD: \`${ARGO_V:-}\` · Kubernetes: \`${K8S_V:-}\`"
+[ -n "$SHARDS" ] && echo "- Controllers: $SHARDS"
 if [ -z "$SERVER_V" ] && [ $API = 1 ]; then
-  finding CRIT "The Kargo API did not answer" "" "kargo login <instance URL> (for the Akuity Platform: the Kargo instance URL from the Akuity UI), then rerun."
+  finding KD-001 CRIT "The Kargo API did not answer" "" "kargo login <instance URL> (for the Akuity Platform: the Kargo instance URL from the Akuity UI), then rerun."
 elif [ -z "$SERVER_V" ]; then
-  finding CRIT "No Kargo API Deployment found in namespace $KNS" "" "Pass --kargo-namespace if Kargo is installed elsewhere, or use --api for Kargo on the Akuity Platform."
+  finding KD-002 CRIT "No Kargo API Deployment found in namespace $KNS" "" "Pass --kargo-namespace if Kargo is installed elsewhere, or use --api for Kargo on the Akuity Platform."
 elif [ -n "$CLI_V" ]; then
   s_minor=$(echo "$SERVER_V" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/'); c_minor=$(echo "$CLI_V" | sed -E 's/^v?([0-9]+\.[0-9]+).*/\1/')
-  [ "$s_minor" != "$c_minor" ] && finding WARN "CLI and server minor versions differ ($CLI_V vs $SERVER_V)" \
+  [ "$s_minor" != "$c_minor" ] && finding KD-003 WARN "CLI and server minor versions differ ($CLI_V vs $SERVER_V)" \
     "Several releases changed the API between minors; mismatches have caused login and promote failures." \
     "Install the CLI that matches the server: https://github.com/akuity/kargo/releases/tag/$SERVER_V"
 fi
 echo
 
+NOW=$(date -u +%s)
+# A Warehouse or Stage that no controller has ever touched has an empty status. With sharded controllers
+# (every Akuity Platform agent is a shard) that happens when nothing is the default shard, or the object
+# names a shard no agent serves; the Project itself still reports Ready.
+reconciled() { [ "$(jq -r '(.status // {}) | (.observedGeneration // .conditions // empty) | tostring' <<<"$1")" != "" ]; }
+shard_of() { jq -r '.spec.shard // .metadata.labels["kargo.akuity.io/shard"] // ""' <<<"$1"; }
+shard_hint() { # shard
+  if [ -n "$1" ]; then
+    if [ $API = 0 ] && [ -n "$CTRLS" ] && [[ $SHARD_NAMES != *" $1 "* ]]; then
+      echo "No controller in $KNS serves shard $1. Set spec.shard to a shard that exists (or remove it to use the default controller), or deploy a controller with SHARD_NAME=$1."
+    else echo "Check that a controller / Akuity agent named $1 exists and is healthy."; fi
+  elif [ $API = 0 ] && [ -n "$CTRLS" ] && [ $HAS_DEFAULT = 1 ]; then
+    echo "The default controller should own it: check its logs (kubectl -n $KNS logs deploy/kargo-controller -c controller --tail=100)."
+  else
+    echo "Objects without a shard are handled only by the default controller. On the Akuity Platform make one agent the default shard (akuity kargo agent update --default-shard), or set spec.shard to an agent's name."
+  fi
+}
+never_reconciled() { # json kind name: records it in UNREC (grouped by shard) and returns 0 if never reconciled
+  local age shard
+  reconciled "$1" && return 1
+  age=$(( NOW - $(jq -r '.metadata.creationTimestamp | fromdateiso8601' <<<"$1") ))
+  [ $age -lt 120 ] && return 1
+  shard=$(shard_of "$1")
+  UNREC+="${shard:-<none>}"$'\t'"$2 $3 ($((age/60)) min old)"$'\n'
+  return 0
+}
+report_unreconciled() {
+  local shard list
+  for shard in $(printf '%s' "$UNREC" | cut -f1 | sort -u); do
+    list=$(printf '%s' "$UNREC" | awk -F'\t' -v s="$shard" '$1==s {print $2}' | paste -sd, - | sed 's/,/, /g')
+    finding KD-020 CRIT "$(printf '%s' "$UNREC" | awk -F'\t' -v s="$shard" '$1==s' | wc -l | tr -d ' ') object(s) never reconciled by any Kargo controller (shard: $shard)" \
+      "$list: empty status; the Project still reports Ready." \
+      "$(shard_hint "$( [ "$shard" != "<none>" ] && echo "$shard")")"
+  done
+}
+
+# ---------------------------------------------------------------- why PROJECT/STAGE
+# Walks the gates a piece of Freight passes on its way into a Stage, in order, and stops at the first one
+# that blocks. Field semantics follow Kargo v1.12 (Stage.IsFreightAvailable, SelectAutoPromotionCandidates,
+# findMatchingPromotionPolicy, autoPromoteFreight).
+GATE_NAMES="G0:Stage exists and is reconciled|G1:Freight sources|G2:Newest Freight is available|G3:Already current|G4:Auto-promotion|G5:Latest Promotion|G6:Verification"
+GATES=""; BLOCKED=""; BLOCK_ARGS=()
+gate() { # ok|skip ID text
+  local mark="✓"; [ "$1" = skip ] && mark="–"
+  printf -- '- %s %s %s\n' "$mark" "$2" "$3"
+  GATES+="$mark $2"$'\t'"$(oneline "$3")"$'\n'
+}
+block() { # ID text code level title evidence next
+  printf -- '- ✗ **%s %s**\n' "$1" "$2"
+  GATES+="✗ $1"$'\t'"$(oneline "$2")"$'\n'
+  BLOCKED=$1; shift 2; BLOCK_ARGS=("$@")
+}
+# jq helpers: duration strings ("1h30m"), PromotionPolicy matching, label selectors, Freight availability.
+JQ_LIB='
+def dur: if . == null or . == "" then 0 else [scan("([0-9.]+)(h|m|s)")] | map((.[0]|tonumber) * (if .[1]=="h" then 3600 elif .[1]=="m" then 60 else 1 end)) | add // 0 end;
+def globre: gsub("(?<c>[.+^$()|\\[\\]\\\\])"; "\\\(.c)") | gsub("\\*\\*"; ".*") | gsub("\\*"; "[^/]*") | gsub("\\?"; ".") | gsub("\\{"; "(") | gsub("\\}"; ")") | gsub(","; "|") | "^" + . + "$";
+def namematch($n): . as $p | if $p == null or $p == "" then true
+  elif $p | startswith("glob:") then ($n | test($p[5:] | globre))
+  elif $p | startswith("regexp:") then ($n | test($p[7:]))
+  elif $p | startswith("regex:") then ($n | test($p[6:]))
+  else $p == $n end;
+def selmatch($l): ((.matchLabels // {}) | to_entries | all(. as $e | $l[$e.key] == $e.value))
+  and ((.matchExpressions // []) | all(. as $x |
+    if $x.operator == "In" then any($x.values[]?; . == $l[$x.key])
+    elif $x.operator == "NotIn" then (any($x.values[]?; . == $l[$x.key]) | not)
+    elif $x.operator == "Exists" then ($l | has($x.key))
+    elif $x.operator == "DoesNotExist" then ($l | has($x.key) | not)
+    else false end));
+def policy($s; $l): first((.spec.promotionPolicies // [])[] |
+  select((.stageSelector // {name: .stage}) as $sel | ($sel.name | namematch($s)) and ($sel | selmatch($l))));
+def lsoak($f; $u; $now): if $f.status.verifiedIn[$u] == null then 0 else
+  [($f.status.verifiedIn[$u].longestSoak | dur), (if $f.status.currentlyIn[$u] then $now - ($f.status.currentlyIn[$u].since | fromdateiso8601) else 0 end)] | max end;
+def avail($stage; $req; $now): . as $f | ($req.sources // {}) as $src | ($src.requiredSoakTime | dur) as $soak |
+  [($src.stages // [])[] | {u: ., verified: ($f.status.verifiedIn[.] != null), soak: (lsoak($f; .; $now) | floor)} | .soaked = ($soak == 0 or .soak >= $soak)] as $ups |
+  if $f.status.approvedFor[$stage] != null then {ok: true, how: "manually approved for \($stage)"}
+  elif $src.direct == true then {ok: true, how: "direct from the Warehouse"}
+  elif ($src.availabilityStrategy // "") == "All" then
+    ($ups | map(select((.verified and .soaked) | not))) as $bad |
+    if ($bad | length) == 0 then {ok: true, how: "verified in all of \($ups | map(.u) | join(", "))"} else {ok: false, strategy: "All", bad: $bad, need: $soak} end
+  else
+    (first($ups[] | select(.verified and .soaked)) // null) as $g |
+    if $g then {ok: true, how: "verified in \($g.u)"} else {ok: false, strategy: "OneOf", bad: $ups, need: $soak} end
+  end;
+'
+fshort() { jq -r '"\(.alias // "?") (\(.metadata.name[0:7]))"' <<<"$1"; }
+
+why_gates() {
+  local P=$1 S=$2 s shard age rst rreason rmsg REQS req i n kind oname okey direct ups strat w wst wreason wmsg nf u src desc=""
+  local WHS FREIGHT PROMOS PC STAGES newest av cur pending="" cand_f="" cand_o="" cand_w=""
+  seen project "$P"; seen stage "$S"
+  STAGES=$(kj stages "$P")
+  s=$(jq -c --arg n "$S" 'first(.items[] | select(.metadata.name==$n)) // empty' <<<"$STAGES")
+  # G0
+  if [ -z "$s" ]; then
+    block G0 "Stage $S not found in Project $P" KD-021 CRIT "Stage $S does not exist in Project $P" \
+      "Stages in $P: $(jq -r '[.items[].metadata.name] | join(", ") | if . == "" then "none (or no read access)" else . end' <<<"$STAGES")" \
+      "Check the spelling and the Project: kargo get stages --project=$P"
+    return
+  fi
+  shard=$(shard_of "$s")
+  if ! reconciled "$s"; then
+    age=$(( NOW - $(jq -r '.metadata.creationTimestamp | fromdateiso8601' <<<"$s") ))
+    block G0 "Stage $S has never been reconciled (shard: ${shard:-none})" KD-020 CRIT "Stage $S has never been reconciled by any Kargo controller (shard: ${shard:-none})" \
+      "Empty status, created $((age/60)) min ago. Controllers seen: ${SHARDS:-none visible from here}.$( [ $age -lt 120 ] && [[ $(shard_hint "$shard") != "No controller"* ]] && echo " It is new: give it a minute.")" \
+      "$(shard_hint "$shard")"
+    return
+  fi
+  IFS=$'\t' read -r rst rreason rmsg < <(cond "$s" Ready)
+  gate ok G0 "Stage exists and is reconciled (shard ${shard:-default}; Ready=${rst:-?}${rreason:+ $rreason})"
+
+  # G1
+  REQS=$(jq -c '.spec.requestedFreight // []' <<<"$s")
+  n=$(jq length <<<"$REQS")
+  WHS=$(kj warehouses "$P"); FREIGHT=$(kj freight "$P"); PROMOS=$(kj promotions "$P"); PC=$(kj projectconfig "$P")
+  for ((i=0; i<n; i++)); do
+    req=$(jq -c ".[$i]" <<<"$REQS")
+    kind=$(jq -r '.origin.kind' <<<"$req"); oname=$(jq -r '.origin.name' <<<"$req")
+    direct=$(jq -r '.sources.direct // false' <<<"$req")
+    ups=$(jq -r '(.sources.stages // []) | join(" ")' <<<"$req")
+    strat=$(jq -r '.sources.availabilityStrategy // "OneOf" | if . == "" then "OneOf" else . end' <<<"$req")
+    seen warehouse "$oname"
+    w=$(jq -c --arg n "$oname" 'first(.items[] | select(.metadata.name==$n)) // empty' <<<"$WHS")
+    if [ -z "$w" ]; then
+      block G1 "$kind $oname does not exist" KD-022 CRIT "Stage $S requests Freight from $kind $oname, which does not exist" \
+        "Warehouses in $P: $(jq -r '[.items[].metadata.name] | join(", ")' <<<"$WHS")" "Fix spec.requestedFreight[].origin.name on Stage $S, or create the Warehouse."
+      return
+    fi
+    if ! reconciled "$w"; then
+      block G1 "Warehouse $oname has never been reconciled" KD-020 CRIT "Warehouse $oname has never been reconciled by any Kargo controller (shard: $(shard_of "$w" | sed 's/^$/none/'))" \
+        "Empty status. Controllers seen: ${SHARDS:-none visible from here}." "$(shard_hint "$(shard_of "$w")")"
+      return
+    fi
+    IFS=$'\t' read -r wst wreason wmsg < <(cond "$w" Ready)
+    nf=$(jq --arg n "$oname" '[.items[] | select(.origin.name==$n)] | length' <<<"$FREIGHT")
+    # Ready=False/DiscoveryInProgress is set at the start of every scheduled discovery: transient, not a fault.
+    if [ "$wst" = False ] && [ "$wreason" != DiscoveryInProgress ]; then
+      block G1 "Warehouse $oname is not Ready ($wreason)" KD-009 CRIT "Warehouse $oname is not Ready ($wreason)" "$wmsg" "$(hint_for "$wmsg"); then: kargo refresh warehouse --project=$P $oname"
+      return
+    fi
+    if [ "$nf" -eq 0 ]; then
+      block G1 "Warehouse $oname has produced no Freight" KD-010 CRIT "Warehouse $oname is Ready but has produced no Freight" "Ready=${wst:-?}${wmsg:+: $wmsg}" \
+        "Check its subscription constraints (semver range, tag prefix such as a leading v, path filters); kargo refresh warehouse --project=$P $oname"
+      return
+    fi
+    for u in $ups; do
+      seen stage "$u"
+      if [ -z "$(jq -r --arg n "$u" 'first(.items[] | select(.metadata.name==$n)) | .metadata.name // empty' <<<"$STAGES")" ]; then
+        block G1 "Upstream Stage $u does not exist" KD-022 CRIT "Stage $S takes Freight from upstream Stage $u, which does not exist" "" "Fix spec.requestedFreight[].sources.stages on Stage $S."
+        return
+      fi
+    done
+    src=""; [ "$direct" = true ] && src="direct"
+    [ -n "$ups" ] && src="${src:+$src, }after $(echo "$ups" | sed 's/ /, /g') ($strat)"
+    desc+="${desc:+; }$kind $oname ($( [ "$wreason" = DiscoveryInProgress ] && echo "discovering now" || echo Ready), $nf Freight; $src)"
+  done
+  gate ok G1 "Freight sources: ${desc:-none requested}"
+
+  # G2 + G3, per origin
+  local g2="" g3=""
+  for ((i=0; i<n; i++)); do
+    req=$(jq -c ".[$i]" <<<"$REQS")
+    kind=$(jq -r '.origin.kind' <<<"$req"); oname=$(jq -r '.origin.name' <<<"$req"); okey="$kind/$oname"
+    newest=$(jq -c --arg k "$kind" --arg n "$oname" '[.items[] | select(.origin.kind==$k and .origin.name==$n)] | sort_by(.discoveredAt // .metadata.creationTimestamp, .metadata.name) | last' <<<"$FREIGHT")
+    av=$(jq -c --arg s "$S" --argjson req "$req" --argjson now "$NOW" "$JQ_LIB avail(\$s; \$req; \$now)" <<<"$newest")
+    if [ "$(jq -r .ok <<<"$av")" != true ]; then
+      local bad first_u
+      bad=$(jq -r '.need as $need | [.bad[] | "\(.u): " + (if .verified | not then "not verified" else "verified, soaked \(.soak / 60 | floor) of \($need / 60 | floor) min" end)] | join("; ")' <<<"$av")
+      first_u=$(jq -r '.bad[0].u // ""' <<<"$av")
+      block G2 "Newest Freight $(fshort "$newest") from $oname is not available to $S yet" KD-023 CRIT \
+        "Newest Freight from $oname is waiting on upstream Stage $first_u" \
+        "Availability $(jq -r .strategy <<<"$av"): $bad" \
+        "Check the upstream Stage first: kargo-doctor why $P/$first_u. Or approve it for $S: kargo approve --project=$P --freight=$(jq -r .metadata.name <<<"$newest") --stage=$S"
+      return
+    fi
+    g2+="${g2:+; }$(fshort "$newest") from $oname ($(jq -r .how <<<"$av"))"
+    cur=$(jq -r --arg k "$okey" '.status.freightHistory[0].items[$k].name // ""' <<<"$s")
+    if [ "$cur" = "$(jq -r .metadata.name <<<"$newest")" ]; then
+      g3+="${g3:+; }$(fshort "$newest") is current"
+    else
+      g3+="${g3:+; }Stage has $( [ -n "$cur" ] && echo "${cur:0:7}" || echo "nothing") from $oname, newest is $(fshort "$newest")"
+      [ -z "$pending" ] && { cand_f=$(jq -r .metadata.name <<<"$newest"); cand_o=$okey; cand_w=$oname; }
+      pending+="$okey "
+    fi
+  done
+  gate ok G2 "Newest Freight is available: $g2"
+  if [ -z "$pending" ]; then
+    gate ok G3 "Already current: $g3. Nothing is waiting to be promoted."
+    gate skip G4 "Auto-promotion: not needed"
+  else
+    gate ok G3 "Not current yet: $g3"
+    # G4
+    local labels pol pol_on st_on hold promos_f
+    labels=$(jq -c '.metadata.labels // {}' <<<"$s")
+    pol=$(jq -c --arg s "$S" --argjson l "$labels" "$JQ_LIB policy(\$s; \$l) // empty" <<<"$PC")
+    pol_on=$(jq -r '.autoPromotionEnabled // false' <<<"${pol:-{\}}")
+    st_on=$(jq -r '.status.autoPromotionEnabled // false' <<<"$s")
+    hold=$(jq -c --arg k "$cand_o" '.status.effectiveAutoPromotionHolds[$k] // empty' <<<"$s")
+    promos_f=$(jq -c --arg s "$S" --arg f "$cand_f" '[.items[] | select(.spec.stage==$s and .spec.freight==$f)]' <<<"$PROMOS")
+    local poltxt
+    poltxt=$( [ -n "$pol" ] && jq -r '"ProjectConfig policy " + (if .stageSelector then "stageSelector " + (.stageSelector | tojson) else "stage: \(.stage)" end) + ", autoPromotionEnabled: \(.autoPromotionEnabled // false)"' <<<"$pol" || echo "No ProjectConfig promotion policy matches $S")
+    if [ "$(jq length <<<"$promos_f")" -gt 0 ]; then
+      gate ok G4 "A Promotion exists for $(echo "$cand_f" | cut -c1-7) ($poltxt)"
+    elif [ "$pol_on" = true ] && [ -n "$hold" ]; then
+      block G4 "Auto-promotion is on but held for $cand_o" KD-025 CRIT "Auto-promotion for $cand_o on Stage $S is on hold" \
+        "$(jq -r '"Hold set by Promotion \(.promotionName // "?") (Freight \(.freightName[0:7] // "?"), actor \(.actor // "?"), \(.createdAt // "")): a Promotion picked Freight other than the auto-promotion candidate."' <<<"$hold")" \
+        "Promote the candidate the way auto-promotion would; on success this clears the hold: kargo promote --project=$P --warehouse=$cand_w --stage=$S"
+      return
+    elif [ "$pol_on" = true ]; then
+      local ev
+      if [ "$st_on" != true ]; then ev="$poltxt, but the Stage status still says autoPromotionEnabled: false, so the Stage has not reconciled since the policy changed."
+      else ev="$poltxt and the Stage knows it, but no Promotion exists for $(echo "$cand_f" | cut -c1-7) yet."; fi
+      block G4 "Auto-promotion is on, Freight is available, but no Promotion yet" KD-014 WARN "Stage $S has auto-promotion on and available Freight, but no Promotion yet" \
+        "$ev The Stage reconciles every 5 minutes, or when Freight or Promotions change (#5590)." \
+        "kargo refresh stage --project=$P $S"
+      return
+    else
+      block G4 "Auto-promotion is off for $S" KD-024 WARN "Auto-promotion is off for Stage $S: it waits for a manual promotion" \
+        "$poltxt." \
+        "kargo promote --project=$P --freight=$cand_f --stage=$S  (or enable auto-promotion for it in the ProjectConfig)"
+      return
+    fi
+  fi
+
+  # G5
+  local last lname lphase lmsg lfreight app app_ns appj auth az steps
+  if [ -n "$cand_f" ]; then
+    last=$(jq -c --arg s "$S" --arg f "$cand_f" '[.items[] | select(.spec.stage==$s and .spec.freight==$f)] | sort_by(.metadata.creationTimestamp, .metadata.name) | last // empty' <<<"$PROMOS")
+  else
+    last=$(jq -c --arg s "$S" '[.items[] | select(.spec.stage==$s)] | sort_by(.metadata.creationTimestamp, .metadata.name) | last // empty' <<<"$PROMOS")
+  fi
+  if [ -z "$last" ]; then
+    gate ok G5 "Latest Promotion: none recorded (Promotions may have been cleaned up)"
+  else
+    lname=$(jq -r .metadata.name <<<"$last"); lphase=$(jq -r '.status.phase // "Pending"' <<<"$last")
+    lmsg=$(jq -r '.status.message // ""' <<<"$last"); lfreight=$(jq -r '.spec.freight // ""' <<<"$last")
+    case $lphase in
+      Succeeded) gate ok G5 "Latest Promotion $lname Succeeded";;
+      Errored|Failed|Aborted)
+        local again="Kargo does not auto-promote Freight again after its last Promotion to this Stage failed. Once fixed, promote it again: kargo promote --project=$P --freight=$lfreight --stage=$S"
+        app=$(printf '%s' "$lmsg" | sed -n 's/.*Application "\([^"]*\)" in namespace "\([^"]*\)" is not authorized.*/\1/p')
+        app_ns=$(printf '%s' "$lmsg" | sed -n 's/.*Application "\([^"]*\)" in namespace "\([^"]*\)" is not authorized.*/\2/p')
+        if [ -n "$app" ]; then
+          seen app "$app"
+          appj=$(argo_app "$app" "$app_ns")
+          auth=$(jq -r '.metadata.annotations["kargo.akuity.io/authorized-stage"] // ""' <<<"${appj:-{\}}")
+          az=$(authz "$auth" "$P:$S")
+          if [ "$az" = glob ]; then
+            block G5 "Latest Promotion $lname $lphase: Argo CD app $app uses a glob" KD-017 CRIT "Argo CD app $app uses a glob in kargo.akuity.io/authorized-stage" \
+              "$lmsg (annotation=\"$auth\")" "List each Stage instead: \"$P:$S\".; then: kargo promote --project=$P --freight=$lfreight --stage=$S"
+          else
+            block G5 "Latest Promotion $lname $lphase: Argo CD app $app is not authorized" KD-018 CRIT "Argo CD app $app_ns/$app is not authorized for Stage $S" \
+              "$lmsg (annotation kargo.akuity.io/authorized-stage=\"${auth:-<missing>}\"$( [ -z "$appj" ] && echo ", app not readable from here"))" \
+              "$(authz_fix "$app" "$app_ns" "$auth" "$P" "$S"); then: kargo promote --project=$P --freight=$lfreight --stage=$S"
+          fi
+        else
+          local h; h=$(hint_for "$lmsg")
+          block G5 "Latest Promotion $lname $lphase" KD-011 CRIT "Stage $S: last Promotion $lphase" "$lmsg" "${h:+$h }$again"
+        fi
+        return;;
+      *)
+        steps=$(jq -r '(.status.stepExecutionMetadata // []) | map(select(.status == "Running")) | last | if . then "step \(.alias) running\(if .message then ": " + .message else "" end)" else "" end' <<<"$last")
+        local apps="" started
+        started=$(jq -r '.status.startedAt // .metadata.creationTimestamp' <<<"$last")
+        for app in $(jq -r '.spec.promotionTemplate.spec.steps[]? | select(.uses=="argocd-update") | .config.apps[]?.name // empty' <<<"$s"); do
+          seen app "$app"
+          app_ns=$(jq -r --arg a "$app" '[.spec.promotionTemplate.spec.steps[]? | select(.uses=="argocd-update") | .config.apps[]? | select(.name==$a) | .namespace // empty] | first // empty' <<<"$s"); app_ns=${app_ns:-$ANS}
+          appj=$(argo_app "$app" "$app_ns")
+          [ -n "$appj" ] && apps+="$(jq -r '"Argo CD app \(.metadata.name): sync \(.status.sync.status // "?"), health \(.status.health.status // "?"), operation \(.status.operationState.phase // "none")\(if .status.operationState.message then " (" + .status.operationState.message + ")" else "" end). "' <<<"$appj")"
+        done
+        block G5 "Latest Promotion $lname is $lphase" KD-026 WARN "Promotion $lname for Stage $S is $lphase" \
+          "Started $(( (NOW - $(jq -rn --arg t "$started" '$t | fromdateiso8601')) / 60 )) min ago. ${steps:+$steps. }${lmsg:+$lmsg. }${apps}$( [ "$lphase" = Pending ] && echo "A Stage runs one Promotion at a time; a Pending one waits for the one before it.")" \
+          "kargo get promotions --project=$P --stage=$S. If it waits on Argo CD, check that app's sync and health (argocd app get <app>)."
+        return;;
+    esac
+  fi
+
+  # G6
+  local nv vh vphase
+  nv=$(jq '.spec.verification.analysisTemplates // [] | length' <<<"$s")
+  vh=$(jq -c '.status.freightHistory[0].verificationHistory[0] // empty' <<<"$s")
+  if [ -z "$(jq -r '.status.freightHistory[0].items // {} | keys[0] // empty' <<<"$s")" ]; then
+    gate skip G6 "Verification: the Stage has no current Freight"
+  elif [ -z "$vh" ]; then
+    gate ok G6 "Verification: $( [ "$nv" -gt 0 ] && echo "$nv AnalysisTemplate(s), no run recorded yet" || echo "not configured")"
+  else
+    vphase=$(jq -r '.phase // ""' <<<"$vh")
+    case $vphase in
+      Successful) gate ok G6 "Verification $( [ "$nv" -gt 0 ] && echo "($nv AnalysisTemplate(s)) passed" || echo "not configured; Kargo marked the current Freight verified")$(jq -r 'if .analysisRun then " (AnalysisRun \(.analysisRun.name))" else "" end' <<<"$vh")";;
+      Pending|Running|"") gate ok G6 "Verification $vphase$(jq -r 'if .analysisRun then " (AnalysisRun \(.analysisRun.name))" else "" end' <<<"$vh"): downstream Stages wait for it";;
+      *)
+        block G6 "Verification $vphase" KD-027 CRIT "Verification of the current Freight in Stage $S: $vphase" \
+          "$(jq -r '"\(.message // "no message")\(if .analysisRun then " (AnalysisRun \(.analysisRun.namespace)/\(.analysisRun.name), phase \(.analysisRun.phase))" else "" end)"' <<<"$vh")" \
+          "$(jq -r --arg p "$P" '(if .analysisRun then "kubectl -n \(.analysisRun.namespace) get analysisruns.argoproj.io \(.analysisRun.name) -o yaml; " else "" end)' <<<"$vh")kargo verify stage --project=$P $S  (reruns it)"
+        return;;
+    esac
+  fi
+}
+
+if [ -n "$WHY" ]; then
+  echo "## Why is \`$WHY\` not getting new Freight?"
+  why_gates "${WHY%%/*}" "${WHY#*/}"
+  if [ -n "$BLOCKED" ]; then
+    for g in $(printf '%s' "$GATE_NAMES" | tr '|' '\n' | cut -d: -f1); do
+      [[ $g > $BLOCKED ]] && { printf -- '- – %s %s: not checked\n' "$g" "$(printf '%s' "$GATE_NAMES" | tr '|' '\n' | sed -n "s/^$g://p")"; GATES+="– $g"$'\t'"not checked"$'\n'; }
+    done
+    echo
+    echo "### Blocked at $BLOCKED"
+    finding "${BLOCK_ARGS[@]}"
+  else
+    echo
+    echo "Nothing is blocking."
+  fi
+  echo
+else
 # ---------------------------------------------------------------- control plane
 echo "## Control plane ($KNS)"
 DEPLOYS=$(kubectl -n "$KNS" get deploy -o json 2>/dev/null)
 n_ok=0
 while IFS=$'\t' read -r name want ready; do
   [ -z "$name" ] && continue
-  if [ "${ready:-0}" -lt "${want:-1}" ]; then finding CRIT "Deployment $name has $ready/$want ready replicas" "" "kubectl -n $KNS describe deploy $name; kubectl -n $KNS logs deploy/$name --tail=50"
+  if [ "${ready:-0}" -lt "${want:-1}" ]; then finding KD-004 CRIT "Deployment $name has $ready/$want ready replicas" "" "kubectl -n $KNS describe deploy $name; kubectl -n $KNS logs deploy/$name --tail=50"
   else n_ok=$((n_ok+1)); fi
-done < <(jq -r '.items[] | "\(.metadata.name)\t\(.spec.replicas // 1)\t\(.status.readyReplicas // 0)"' <<<"$DEPLOYS")
+done < <(jq -r '.items[] | "\(.metadata.name)\t\(.spec.replicas // 1)\t\(.status.readyReplicas // 0)"' <<<"${DEPLOYS:-{\"items\":[]\}}")
 echo "- $n_ok Deployment(s) fully ready."
 while IFS=$'\t' read -r pod restarts reason; do
   [ -z "$pod" ] && continue
-  finding WARN "Pod $pod restarted $restarts time(s), last termination: ${reason:-unknown}" "" \
+  finding KD-005 WARN "Pod $pod restarted $restarts time(s), last termination: ${reason:-unknown}" "" \
     "$( [ "$reason" = OOMKilled ] && echo "Raise its memory limit in the chart values." || echo "kubectl -n $KNS logs $pod --previous")"
-done < <(kubectl -n "$KNS" get pods -o json | jq -r '.items[] | .status.containerStatuses[]? as $c | select($c.restartCount>0) | "\(.metadata.name)\t\($c.restartCount)\t\($c.lastState.terminated.reason // "")"')
+done < <(kubectl -n "$KNS" get pods -o json 2>/dev/null | jq -r '.items[] | .status.containerStatuses[]? as $c | select($c.restartCount>0) | "\(.metadata.name)\t\($c.restartCount)\t\($c.lastState.terminated.reason // "")"')
 CERTS=$(kubectl -n "$KNS" get certificates.cert-manager.io -o json 2>/dev/null)
 if [ -n "$CERTS" ]; then
   while IFS=$'\t' read -r c st msg; do
-    [ "$st" != True ] && finding CRIT "cert-manager Certificate $c is not Ready" "$msg" "Kargo's webhooks need this certificate; check cert-manager logs and the Issuer."
+    [ "$st" != True ] && finding KD-006 CRIT "cert-manager Certificate $c is not Ready" "$msg" "Kargo's webhooks need this certificate; check cert-manager logs and the Issuer."
   done < <(jq -r '.items[] | "\(.metadata.name)\t\((.status.conditions // [])[] | select(.type=="Ready") | .status)\t\((.status.conditions // [])[] | select(.type=="Ready") | .message)"' <<<"$CERTS")
 fi
 echo
@@ -154,8 +523,7 @@ echo "## Controller errors in the last $SINCE"
 # Some errors (git output) span several physical lines: join lines without a leading timestamp back on.
 # Helm installs log in console format (time TAB level TAB caller TAB msg TAB json); the Akuity agent logs
 # JSON lines. JSON ERROR records are rewritten into the console layout so both group the same way.
-CTRLS=$(kubectl -n "$KNS" get deploy -l app.kubernetes.io/name=kargo,app.kubernetes.io/component=controller -o name 2>/dev/null)
-[ -z "$CTRLS" ] && finding WARN "No Kargo controller Deployment found in namespace $KNS" "" "Pass --kargo-namespace (the Akuity Platform agent runs in akuity)."
+[ -z "$CTRLS" ] && finding KD-007 WARN "No Kargo controller Deployment found in namespace $KNS" "" "Pass --kargo-namespace (the Akuity Platform agent runs in akuity)."
 LOGS=$(for d in $CTRLS; do kubectl -n "$KNS" logs "$d" -c controller --since="$SINCE" 2>/dev/null; done \
   | awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2}T|^[{]/ { if (rec != "") print rec; rec = $0; next } { rec = rec " " $0 } END { if (rec != "") print rec }' \
   | while IFS= read -r line; do
@@ -169,16 +537,15 @@ else
   # Each line: time, level, caller, message, JSON fields. Group by message + the "error" field, with long
   # quoted names, hashes and paths normalised away, so repeats of the same failure collapse into one line.
   # "Reconciler error" lines repeat the same error a second time, so they are skipped.
-  echo "$LOGS" | awk -F'\t' '$4 != "Reconciler error" {print $4 "\t" $5}' \
+  while read -r count msg; do
+    finding KD-008 INFO "$count× $(echo "$msg" | cut -c1-150)…" "$msg" "$(hint_for "$msg")"
+  done < <(echo "$LOGS" | awk -F'\t' '$4 != "Reconciler error" {print $4 "\t" $5}' \
     | while IFS=$'\t' read -r msg js; do
         err=$(jq -r '.error // empty | gsub("[\n\t]+"; " ")' <<<"$js" 2>/dev/null)
         echo "$msg${err:+: $err}"
       done \
     | sed -E 's/[0-9a-f]{40}/<sha>/g; s/repo-[0-9]+/repo-N/g; s/"[^"]{25,}"/"…"/g; s/namespace "[^"]+"/namespace "…"/g' \
-    | cut -c1-600 | sort | uniq -c | sort -rn | head -5 \
-    | while read -r count msg; do
-        finding INFO "$count× $(echo "$msg" | cut -c1-150)…" "$msg" "$(hint_for "$msg")"
-      done
+    | cut -c1-600 | sort | uniq -c | sort -rn | head -5)
 fi
 echo
 
@@ -189,31 +556,9 @@ else
   PROJECTS=$(kubectl get projects.kargo.akuity.io -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
 fi
 [ -n "$ONLY_PROJECT" ] && PROJECTS=$ONLY_PROJECT
-NOW=$(date -u +%s)
-# A Warehouse or Stage that no controller has ever touched has an empty status. With sharded controllers
-# (every Akuity Platform agent is a shard) that happens when nothing is the default shard, or the object
-# names a shard no agent serves; the Project itself still reports Ready.
-never_reconciled() { # json kind name: records it in UNREC (grouped by shard) and returns 0 if never reconciled
-  local age shard
-  [ "$(jq -r '(.status // {}) | (.observedGeneration // .conditions // empty) | tostring' <<<"$1")" != "" ] && return 1
-  age=$(( NOW - $(jq -r '.metadata.creationTimestamp | fromdateiso8601' <<<"$1") ))
-  [ $age -lt 120 ] && return 1
-  shard=$(jq -r '.spec.shard // .metadata.labels["kargo.akuity.io/shard"] // ""' <<<"$1")
-  UNREC+="${shard:-<none>}"$'\t'"$2 $3 ($((age/60)) min old)"$'\n'
-  return 0
-}
-report_unreconciled() {
-  local shard list
-  for shard in $(printf '%s' "$UNREC" | cut -f1 | sort -u); do
-    list=$(printf '%s' "$UNREC" | awk -F'\t' -v s="$shard" '$1==s {print $2}' | paste -sd, - | sed 's/,/, /g')
-    finding CRIT "$(printf '%s' "$UNREC" | awk -F'\t' -v s="$shard" '$1==s' | wc -l) object(s) never reconciled by any Kargo controller (shard: $shard)" \
-      "$list: empty status; the Project still reports Ready." \
-      "$( [ "$shard" != "<none>" ] && echo "Check that a controller / Akuity agent named $shard exists and is healthy." \
-        || echo "Objects without a shard are handled only by the default controller. On the Akuity Platform make one agent the default shard (akuity kargo agent update --default-shard), or set spec.shard to an agent's name.")"
-  done
-}
 for P in $PROJECTS; do
-  UNREC=""
+  UNREC=""; CUR_P=$P
+  seen project "$P"
   echo "## Project \`$P\`"
   PC=$(kj projectconfig "$P")
   AUTO=$(jq -r '[(.spec.promotionPolicies // [])[] | select(.autoPromotionEnabled==true) | (.stage // .stageSelector.name // empty)] | join(" ")' <<<"$PC")
@@ -225,19 +570,21 @@ for P in $PROJECTS; do
 
   # Warehouses
   for W in $(jq -r '.items[].metadata.name' <<<"$WHS"); do
+    seen warehouse "$W"
     w=$(jq --arg n "$W" '.items[] | select(.metadata.name==$n)' <<<"$WHS")
     never_reconciled "$w" Warehouse "$W" && continue
     IFS=$'\t' read -r st reason msg < <(cond "$w" Ready)
     nf=$(jq --arg n "$W" '[.items[] | select(.origin.name==$n)] | length' <<<"$FREIGHT")
-    if [ "$st" = False ]; then
-      finding CRIT "Warehouse $W is not Ready ($reason)" "$msg" "$(hint_for "$msg")"
+    if [ "$st" = False ] && [ "$reason" != DiscoveryInProgress ]; then
+      finding KD-009 CRIT "Warehouse $W is not Ready ($reason)" "$msg" "$(hint_for "$msg")"
     elif [ "$nf" -eq 0 ] && [ "$st" = True ]; then
-      finding WARN "Warehouse $W is Ready but has produced no Freight" "" "Check its subscription constraints (semver range, tag prefix such as a leading v, path filters); kargo refresh warehouse --project=$P $W"
+      finding KD-010 WARN "Warehouse $W is Ready but has produced no Freight" "" "Check its subscription constraints (semver range, tag prefix such as a leading v, path filters); kargo refresh warehouse --project=$P $W"
     fi
   done
 
   # Stages
   for S in $(jq -r '.items[].metadata.name' <<<"$STAGES"); do
+    seen stage "$S"
     s=$(jq --arg n "$S" '.items[] | select(.metadata.name==$n)' <<<"$STAGES")
     never_reconciled "$s" Stage "$S" && continue
     cur=$(jq -r '.status.freightHistory[0].items // {} | [.[].name] | first // ""' <<<"$s")
@@ -249,11 +596,11 @@ for P in $PROJECTS; do
     health=$(jq -r '.status.health.status // ""' <<<"$s")
 
     if [ "$lphase" = Errored ] || [ "$lphase" = Failed ]; then
-      finding CRIT "Stage $S: last Promotion $lphase" "$lmsg" "$(hint_for "$lmsg")"
+      finding KD-011 CRIT "Stage $S: last Promotion $lphase" "$lmsg" "$(hint_for "$lmsg")"
     elif [ "$rst" = False ] && [ -n "$cur" ]; then
-      finding WARN "Stage $S is not Ready ($rreason)" "$rmsg" "$(hint_for "$rmsg")"
+      finding KD-012 WARN "Stage $S is not Ready ($rreason)" "$rmsg" "$(hint_for "$rmsg")"
     fi
-    [ "$health" = Unhealthy ] && finding WARN "Stage $S is Unhealthy" "$(jq -r '.status.health.issues // [] | join("; ")' <<<"$s")" "Open the Stage in the UI or: kargo get stage --project=$P $S -o yaml"
+    [ "$health" = Unhealthy ] && finding KD-013 WARN "Stage $S is Unhealthy" "$(jq -r '.status.health.issues // [] | join("; ")' <<<"$s")" "Open the Stage in the UI or: kargo get stage --project=$P $S -o yaml"
 
     # Auto-promotion enabled, Freight available, nothing promoted yet (Kargo picks up a ProjectConfig change
     # only on the Stage's next reconcile, up to 5 minutes later).
@@ -261,7 +608,7 @@ for P in $PROJECTS; do
       origins=$(jq -r '[.spec.requestedFreight[]? | select(.sources.direct==true) | .origin.name] | join(" ")' <<<"$s")
       for o in $origins; do
         if [ "$(jq --arg n "$o" '[.items[] | select(.origin.name==$n)] | length' <<<"$FREIGHT")" -gt 0 ]; then
-          finding WARN "Stage $S has auto-promotion on and Freight from $o, but no Promotion yet" \
+          finding KD-014 WARN "Stage $S has auto-promotion on and Freight from $o, but no Promotion yet" \
             "Kargo applies a ProjectConfig change on the Stage's next reconcile (every 5 minutes) or when new Freight arrives." \
             "kargo refresh stage --project=$P $S"
           break
@@ -271,28 +618,26 @@ for P in $PROJECTS; do
 
     # Argo CD Applications updated by this Stage (inline steps only; PromotionTasks are not expanded).
     for A in $(jq -r '.spec.promotionTemplate.spec.steps[]? | select(.uses=="argocd-update") | .config.apps[]?.name // empty' <<<"$s"); do
+      seen app "$A"
       app_ns=$(jq -r --arg a "$A" '.spec.promotionTemplate.spec.steps[]? | select(.uses=="argocd-update") | .config.apps[]? | select(.name==$a) | .namespace // empty' <<<"$s"); app_ns=${app_ns:-$ANS}
       if [ $API = 1 ] && [ -z "${ARGOCD_SERVER:-}" ]; then
-        finding INFO "Argo CD app $A not checked" "" "Set ARGOCD_SERVER and ARGOCD_AUTH_TOKEN (a read-only account token) to include Argo CD apps."; continue
+        finding KD-015 INFO "Argo CD app $A not checked" "" "Set ARGOCD_SERVER and ARGOCD_AUTH_TOKEN (a read-only account token) to include Argo CD apps."; continue
       fi
       app=$(argo_app "$A" "$app_ns")
-      if [ -z "$app" ]; then finding CRIT "Stage $S updates Argo CD app $app_ns/$A, which does not exist" "" "Check the app name/namespace in the argocd-update step."; continue; fi
+      if [ -z "$app" ]; then finding KD-016 CRIT "Stage $S updates Argo CD app $app_ns/$A, which does not exist" "" "Check the app name/namespace in the argocd-update step."; continue; fi
       auth=$(jq -r '.metadata.annotations["kargo.akuity.io/authorized-stage"] // ""' <<<"$app")
-      # Kargo v1.12 accepts a comma-separated list of <project>:<stage> and rejects "*" globs outright.
-      authorized=$(jq -rn --arg v "$auth" --arg want "$P:$S" \
-        '[$v | split(",")[] | gsub("[ \t]"; "") | select(length > 0)] | if any(contains("*")) then "glob" elif index($want) then "yes" else "no" end')
+      authorized=$(authz "$auth" "$P:$S")
       if [ "$authorized" = glob ]; then
-        finding CRIT "Argo CD app $A uses a glob in kargo.akuity.io/authorized-stage" "annotation=\"$auth\"" \
+        finding KD-017 CRIT "Argo CD app $A uses a glob in kargo.akuity.io/authorized-stage" "annotation=\"$auth\"" \
           "Glob expressions are no longer accepted (the promotion errors). List each Stage instead: \"$P:$S\" or \"$P:$S,other-project:other-stage\"."
       elif [ "$authorized" = no ]; then
-        finding CRIT "Argo CD app $A is not authorized for Stage $S" "annotation kargo.akuity.io/authorized-stage=\"${auth:-<missing>}\"" \
-          "$( [ $API = 1 ] && echo "Add the annotation kargo.akuity.io/authorized-stage: \"$P:$S\" to the Application in Git or in its Akuity manifest (akuity argocd apply)." \
-            || echo "kubectl -n $app_ns annotate application $A kargo.akuity.io/authorized-stage=$P:$S --overwrite")"
+        finding KD-018 CRIT "Argo CD app $A is not authorized for Stage $S" "annotation kargo.akuity.io/authorized-stage=\"${auth:-<missing>}\"" \
+          "$(authz_fix "$A" "$app_ns" "$auth" "$P" "$S")"
       fi
       prune=$(jq -r '[.status.resources[]? | select(.requiresPruning==true) | "\(.kind)/\(.name)"] | join(", ")' <<<"$app")
       autosync=$(jq -r '.spec.syncPolicy.automated // empty' <<<"$app")
       if [ -n "$prune" ] && [ -z "$autosync" ]; then
-        finding WARN "Argo CD app $A has resources waiting to be pruned: $prune" \
+        finding KD-019 WARN "Argo CD app $A has resources waiting to be pruned: $prune" \
           "Auto-sync is off and argocd-update never sets the sync operation's prune flag, so Kargo promotions leave these behind while the Stage stays Healthy." \
           "Prune once with: argocd app sync $A --prune. To prune on every promotion, see https://github.com/shanurwan/argo-support-casebook/tree/main/cases/kargo-6765-prune-without-autosync"
       fi
@@ -301,7 +646,87 @@ for P in $PROJECTS; do
   report_unreconciled
   echo
 done
+CUR_P=""
+fi
 
 echo "## Summary"
-echo "- $CRIT critical, $WARN warning finding(s)."
+if [ -n "$WHY" ]; then
+  echo "- $( [ -n "$BLOCKED" ] && echo "Blocked at $BLOCKED." || echo "Nothing is blocking.") $CRIT critical, $WARN warning finding(s)."
+else
+  echo "- $CRIT critical, $WARN warning finding(s)."
+fi
+
+# ---------------------------------------------------------------- --ticket
+# Redaction (always): bearer/basic tokens, key=value secrets, credentials in URLs, emails, long base64 or
+# hex strings (40-hex Freight IDs / commit SHAs and sha256: digests are kept). --redact-names also maps each
+# project, stage, warehouse and app name (and the API host) to a stable short hash.
+redact() {
+  local names='{}' kind name h pre
+  if [ $REDACT_NAMES = 1 ]; then
+    names=$(printf '%s' "$NAMES" | awk -F'\t' 'NF==2 && !seen[$2]++' | while IFS=$'\t' read -r kind name; do
+      h=$(printf '%s' "$name" | cksum | awk '{printf "%06x", $1 % 16777216}')
+      case $kind in project) pre=proj;; stage) pre=stage;; warehouse) pre=wh;; app) pre=app;; *) pre=host;; esac
+      jq -cn --arg k "$name" --arg v "$pre-$h" '{($k): $v}'
+    done | jq -cs 'add // {}')
+  fi
+  jq -Rr --argjson names "$names" '
+    def esc: gsub("(?<c>[.*+?^$(){}|\\[\\]\\\\/])"; "\\\(.c)");
+    reduce ($names | to_entries | sort_by(-(.key | length)))[] as $e (.;
+      gsub("(?<![A-Za-z0-9_.-])" + ($e.key | esc) + "(?![A-Za-z0-9_-])"; $e.value))
+    | gsub("(?i)(?<k>bearer|basic)(?<s>\\s+)[A-Za-z0-9._~+/=-]{8,}"; "\(.k)\(.s)<redacted>")
+    | gsub("(?i)(?<k>password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)(?<s>\"?\\s*[:=]\\s*\"?)[^\\s\"'"'"',;&}]+"; "\(.k)\(.s)<redacted>")
+    | gsub("(?<s>[A-Za-z][A-Za-z0-9+.-]*://)[^/@\\s:]+(:[^/@\\s]*)?@"; "\(.s)<redacted>@")
+    | gsub("(?<![A-Za-z0-9._%+-])(?!git@)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"; "<email>")
+    | gsub("(?<p>sha256:)?(?<t>[A-Za-z0-9+/_=-]{32,})"; (.p // "") as $p | .t as $t |
+        if $p == "" and ($t | test("[A-Z]")) and ($t | test("[a-z]")) and ($t | test("[0-9]")) then "<redacted>"
+        elif $p == "" and ($t | test("^[0-9a-fA-F]+$")) and ($t | length) != 40 then "<redacted>"
+        else $p + $t end)'
+}
+cut_mid() { local s=$1 n=$2; if [ ${#s} -gt "$n" ]; then printf '%s … %s' "${s:0:$((n*55/100))}" "${s: -$((n*40/100))}"; else printf '%s' "$s"; fi; }
+print_ticket() {
+  local nf total shown=0 lvl code title ev nx nexts="" n_info
+  total=$(printf '%s' "$FINDINGS" | grep -c . || true)
+  n_info=$((total - CRIT - WARN))
+  echo '```text'
+  echo "kargo-doctor ticket · $(date -u +%Y-%m-%dT%H:%MZ) · $( [ -n "$WHY" ] && echo "why $WHY" || { [ -n "$ONLY_PROJECT" ] && echo "project $ONLY_PROJECT" || echo "all projects"; })"
+  echo "Kargo server ${SERVER_V:-not found} · CLI ${CLI_V:-not installed} · Argo CD ${ARGO_V:-?} · Kubernetes ${K8S_V:-?}"
+  echo "Mode: $MODE"
+  echo "Controller shards: ${SHARDS:-none visible from here}"
+  if [ -n "$WHY" ]; then
+    echo "Gates: $(printf '%s' "$GATES" | cut -f1 | awk '{printf "%s%s%s", (NR>1 ? " " : ""), $2, $1}')"
+    [ -n "$BLOCKED" ] && echo "Blocked at $BLOCKED: $(cut_mid "$(printf '%s' "$GATES" | awk -F'\t' -v g="✗ $BLOCKED" '$1==g {print $2}')" 150)" || echo "Nothing is blocking."
+  fi
+  echo "Findings: $CRIT critical, $WARN warning, $n_info info"
+  while IFS=$'\t' read -r lvl code title ev nx; do
+    [ -z "$code" ] && continue
+    shown=$((shown+1))
+    if [ $shown -le 12 ]; then
+      echo "$shown. $lvl $code $(cut_mid "$title" 130)"
+      [ -n "$ev" ] && echo "   evidence: $(cut_mid "$ev" 220)"
+      [ -n "$nx" ] && [[ $nexts != *"$nx"* ]] && nexts+="$code: $nx"$'\n'
+    fi
+  done < <(printf '%s' "$FINDINGS" | awk -F'\t' 'NF { r = ($1=="CRIT") ? 1 : ($1=="WARN") ? 2 : 3; printf "%d\t%05d\t%s\n", r, NR, $0 }' | sort -t$'\t' -k1,1n -k2,2n | cut -f3-)
+  [ "$shown" -gt 12 ] && echo "… $((shown-12)) more finding(s): run without --ticket for the full report"
+  if [ -n "$nexts" ]; then
+    echo "Next:"
+    # Commands are printed whole (a cut command is useless); prose is shortened. "; then:" starts a new line.
+    printf '%s' "$nexts" | head -10 | while IFS= read -r nx; do
+      case $nx in
+        *": kubectl "*|*": kargo "*|*": argocd "*) printf -- '- %s\n' "${nx//; then: /$'\n'  then: }";;
+        *) echo "- $(cut_mid "$nx" 230)";;
+      esac
+    done
+  fi
+  echo "Finding reference: $DOC#finding-reference"
+  echo '```'
+}
+if [ $TICKET = 1 ]; then
+  # Redact before anything is shortened, so a cut can never leave half a secret behind; then once more.
+  FINDINGS=$(printf '%s' "$FINDINGS" | redact); GATES=$(printf '%s' "$GATES" | redact)
+  [ -n "$FINDINGS" ] && FINDINGS+=$'\n'
+  [ -n "$GATES" ] && GATES+=$'\n'
+  print_ticket | redact >&3
+fi
+
+if [ -n "$WHY" ]; then [ -n "$BLOCKED" ] && exit 1 || exit 0; fi
 [ $CRIT -gt 0 ] && exit 1 || exit 0
